@@ -48,12 +48,13 @@ st.markdown(
         box-shadow: 0 4px 10px rgba(0,0,0,0.04);
     }
 
-    .formula-box {
+    .input-card {
         background: #ffffff;
         border: 1px solid #d8e6dc;
-        border-radius: 10px;
-        padding: 14px;
-        margin-bottom: 12px;
+        border-radius: 12px;
+        padding: 18px;
+        box-shadow: 0 4px 10px rgba(0,0,0,0.04);
+        margin-bottom: 18px;
     }
 
     .small-muted {
@@ -100,7 +101,9 @@ DEFAULT_EQUIPMENT_FILE = os.path.join(
 
 
 # -------------------------------------------------
-# Fallback equipment formula reference
+# Internal formula reference
+# This is used if data/equipment_degradation.csv is absent.
+# Users do NOT need to upload this file.
 # -------------------------------------------------
 FALLBACK_REFERENCE = pd.DataFrame([
     {
@@ -128,7 +131,7 @@ FALLBACK_REFERENCE = pd.DataFrame([
 
 
 # -------------------------------------------------
-# Helper functions
+# Helper Functions
 # -------------------------------------------------
 def clean_columns(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
@@ -151,6 +154,10 @@ def read_ineos_file(uploaded_file):
 
 
 def load_equipment_reference():
+    """
+    Formula CSV is loaded internally from data/equipment_degradation.csv.
+    It is not uploaded by the user.
+    """
     if os.path.exists(DEFAULT_EQUIPMENT_FILE):
         try:
             return clean_columns(pd.read_csv(DEFAULT_EQUIPMENT_FILE))
@@ -228,39 +235,12 @@ def load_formula_reference(reference_df: pd.DataFrame, equipment_name: str, fiel
     return str(row.iloc[0].get(field, "Not available"))
 
 
-def get_default_user_parameters(raw_df: pd.DataFrame):
-    df = clean_columns(raw_df)
-
-    for col in [
-        "Steam_tonnes",
-        "Production_Index",
-        "boiler_energy KWh",
-        "reforemer_energy KWh",
-        "furnace_energy KWh",
-        "Operating_Hours",
-    ]:
-        df[col] = safe_numeric(df[col])
-
-    boiler_eta = (
-        df["Steam_tonnes"] / df["boiler_energy KWh"].replace(0, np.nan)
-    ).replace([np.inf, -np.inf], np.nan).dropna()
-
-    furnace_u = (
-        df["furnace_energy KWh"] / df["Operating_Hours"].replace(0, np.nan)
-    ).replace([np.inf, -np.inf], np.nan).dropna()
-
-    reformer_a = (
-        df["Production_Index"] / df["reforemer_energy KWh"].replace(0, np.nan)
-    ).replace([np.inf, -np.inf], np.nan).dropna()
-
-    return {
-        "eta": float(boiler_eta.iloc[-1]) if not boiler_eta.empty else 1.0,
-        "u": float(furnace_u.iloc[-1]) if not furnace_u.empty else 1.0,
-        "a": float(reformer_a.iloc[-1]) if not reformer_a.empty else 1.0,
-    }
-
-
 def linear_degradation_from_user(current_value, baseline_value, total_days):
+    """
+    Used for:
+    Boiler: k = -(1 / η0) × dη/dt
+    Furnace: k = -(1 / U0) × dU/dt
+    """
     if baseline_value == 0 or total_days <= 0:
         return np.nan
 
@@ -269,6 +249,10 @@ def linear_degradation_from_user(current_value, baseline_value, total_days):
 
 
 def log_degradation_from_user(current_value, baseline_value, total_days):
+    """
+    Used for:
+    Reformer: k = -ln(A(t)/A0) / t
+    """
     if baseline_value <= 0 or current_value <= 0 or total_days <= 0:
         return np.nan
 
@@ -277,7 +261,7 @@ def log_degradation_from_user(current_value, baseline_value, total_days):
 
 
 # -------------------------------------------------
-# Core calculation
+# Core Calculation
 # -------------------------------------------------
 def calculate_equipment_degradation(
     raw_df: pd.DataFrame,
@@ -313,6 +297,7 @@ def calculate_equipment_degradation(
     for col in numeric_cols:
         df[col] = safe_numeric(df[col])
 
+    # Safe denominator columns
     df["Operating_Hours_safe"] = df["Operating_Hours"].replace(0, np.nan)
     df["boiler_energy_safe"] = df["boiler_energy KWh"].replace(0, np.nan)
     df["furnace_energy_safe"] = df["furnace_energy KWh"].replace(0, np.nan)
@@ -346,7 +331,7 @@ def calculate_equipment_degradation(
 
     dt = df["timestamp"].diff().dt.days.fillna(1).replace(0, 1)
 
-    # Dataset trend degradation
+    # Dataset-based historical degradation trend
     df["boiler_k_per_day"] = -(
         df["boiler_efficiency_proxy"].diff().fillna(0) / dt
     ) / boiler_eta0
@@ -372,10 +357,12 @@ def calculate_equipment_degradation(
     df["furnace_degradation_pct_year"] = df["furnace_k_per_day"] * 365 * 100
     df["reformer_degradation_pct_year"] = df["reformer_k_per_day"] * 365 * 100
 
+    # Equipment emission intensity
     df["boiler_emission_intensity"] = df["boiler"] / df["boiler_energy_safe"]
     df["furnace_emission_intensity"] = df["furance"] / df["furnace_energy_safe"]
     df["reformer_emission_intensity"] = df["reformer"] / df["reformer_energy_safe"]
 
+    # Equipment total emissions and energy
     df["equipment_total_emissions_tCO2e"] = (
         df["boiler"]
         + df["furance"]
@@ -392,6 +379,7 @@ def calculate_equipment_degradation(
 
     total_days = max(1, int((df["timestamp"].max() - df["timestamp"].min()).days))
 
+    # User-input-based degradation calculation
     user_boiler_deg = linear_degradation_from_user(user_eta, boiler_eta0, total_days)
     user_furnace_deg = linear_degradation_from_user(user_u, furnace_u0, total_days)
     user_reformer_deg = log_degradation_from_user(user_a, reformer_a0, total_days)
@@ -401,6 +389,7 @@ def calculate_equipment_degradation(
     summary_config = [
         {
             "Equipment": "Boiler",
+            "Parameter": "η / n - Boiler thermal efficiency",
             "User Input": f"η = {user_eta:.6f}",
             "User Input Degradation % / Year": user_boiler_deg,
             "Emission Column": "boiler",
@@ -413,6 +402,7 @@ def calculate_equipment_degradation(
         },
         {
             "Equipment": "Furnace",
+            "Parameter": "U - Effective heat flux",
             "User Input": f"U = {user_u:.6f}",
             "User Input Degradation % / Year": user_furnace_deg,
             "Emission Column": "furance",
@@ -425,6 +415,7 @@ def calculate_equipment_degradation(
         },
         {
             "Equipment": "Reformer",
+            "Parameter": "A - Catalyst activity",
             "User Input": f"A = {user_a:.6f}",
             "User Input Degradation % / Year": user_reformer_deg,
             "Emission Column": "reformer",
@@ -451,6 +442,7 @@ def calculate_equipment_degradation(
 
         rows.append({
             "Equipment": equipment,
+            "Parameter": item["Parameter"],
             "User Input": item["User Input"],
             "Proxy Used": item["Proxy Used"],
             "Baseline Proxy": round(float(item["Baseline Proxy"]), 6),
@@ -473,23 +465,16 @@ def calculate_equipment_degradation(
 
 
 # -------------------------------------------------
-# Graph filtering
+# Graph Filtering
 # -------------------------------------------------
 WEEKDAY_MAP = {
-    "monday": 0,
-    "mon": 0,
-    "tuesday": 1,
-    "tue": 1,
-    "wednesday": 2,
-    "wed": 2,
-    "thursday": 3,
-    "thu": 3,
-    "friday": 4,
-    "fri": 4,
-    "saturday": 5,
-    "sat": 5,
-    "sunday": 6,
-    "sun": 6,
+    "monday": 0, "mon": 0,
+    "tuesday": 1, "tue": 1,
+    "wednesday": 2, "wed": 2,
+    "thursday": 3, "thu": 3,
+    "friday": 4, "fri": 4,
+    "saturday": 5, "sat": 5,
+    "sunday": 6, "sun": 6,
 }
 
 MONTH_MAP = {
@@ -632,7 +617,7 @@ def aggregate_for_graph(df, metric_col, granularity):
 
 
 # -------------------------------------------------
-# Report generator
+# Report Generator
 # -------------------------------------------------
 def generate_markdown_report(summary_df, result_df):
     latest_date = result_df["timestamp"].max().strftime("%Y-%m-%d")
@@ -655,19 +640,21 @@ def generate_markdown_report(summary_df, result_df):
 - Total GHG Emissions: {total_ghg:,.2f} tCO2e
 - Equipment-attributed Emissions: {total_equipment:,.2f} tCO2e
 
-## Equipment Summary
+## User-Entered Equipment Parameters
 """
 
     for _, row in summary_df.iterrows():
         report += f"""
-
 ### {row['Equipment']}
+- Parameter: {row['Parameter']}
 - User Input: {row['User Input']}
-- Status: {row['Status']}
+- Baseline Proxy: {row['Baseline Proxy']}
 - User Input Degradation % / Year: {row['User Input Degradation % / Year']}
 - Dataset Average Degradation % / Year: {row['Dataset Avg Degradation % / Year']}
+- Status: {row['Status']}
 - Total Emissions: {row['Total Emissions tCO2e']} tCO2e
 - Total Energy: {row['Total Energy kWh']} kWh
+- Formula: {row['Formula']}
 - Key Factors: {row['Key Factors']}
 - Common Failure Modes: {row['Common Failure Modes']}
 - Monitoring Data: {row['Monitoring Data']}
@@ -680,7 +667,7 @@ The app uses equipment-specific degradation formulas from the internal equipment
 
 User-provided parameters:
 - Furnace: U = effective heat flux
-- Boiler: η = boiler thermal efficiency
+- Boiler: η / n = boiler thermal efficiency
 - Reformer: A = catalyst activity
 
 Baseline values are calculated from the first selected baseline window of the INEOS dataset.
@@ -711,6 +698,12 @@ baseline_days = st.sidebar.slider(
     step=1
 )
 
+st.sidebar.markdown("---")
+st.sidebar.info(
+    "Equipment degradation formulas are loaded internally from the system file. "
+    "Users only need to upload the INEOS Excel dataset and enter equipment parameters."
+)
+
 
 # -------------------------------------------------
 # Load Data
@@ -737,46 +730,60 @@ if missing_cols:
 
 
 # -------------------------------------------------
-# User parameter inputs
+# Main UI Header
 # -------------------------------------------------
-defaults = get_default_user_parameters(ineos_df)
-
-st.sidebar.markdown("---")
-st.sidebar.markdown("### User Equipment Parameters")
-
-st.sidebar.caption(
-    "Enter current measured equipment parameters. These values are used for degradation estimation."
+st.title("🏭 INEOS Equipment Carbon Footprint Calculator")
+st.write(
+    "Calculate equipment-wise carbon emissions and degradation for Boiler, Furnace, and Reformer "
+    "using INEOS daily CO₂ data and user-entered equipment parameters."
 )
 
-user_eta = st.sidebar.number_input(
-    "Boiler η - Thermal Efficiency",
-    min_value=0.000001,
-    value=float(defaults["eta"]),
-    step=0.001,
-    format="%.6f"
+
+# -------------------------------------------------
+# User Parameter Inputs - visible in main page
+# -------------------------------------------------
+st.markdown("## ⚙️ Enter Equipment Parameters")
+
+st.markdown(
+    """
+    <div class="input-card">
+    Enter the current measured values for each equipment parameter. These values are used directly in degradation calculation.
+    </div>
+    """,
+    unsafe_allow_html=True
 )
 
-user_u = st.sidebar.number_input(
-    "Furnace U - Effective Heat Flux",
-    min_value=0.000001,
-    value=float(defaults["u"]),
-    step=0.001,
-    format="%.6f"
-)
+param_col1, param_col2, param_col3 = st.columns(3)
 
-user_a = st.sidebar.number_input(
-    "Reformer A - Catalyst Activity",
-    min_value=0.000001,
-    value=float(defaults["a"]),
-    step=0.001,
-    format="%.6f"
-)
+with param_col1:
+    user_u = st.number_input(
+        "Furnace U - Effective Heat Flux",
+        min_value=0.000001,
+        value=1.000000,
+        step=0.001,
+        format="%.6f",
+        help="Enter current effective heat flux value for the furnace."
+    )
 
-st.sidebar.markdown("---")
-st.sidebar.info(
-    "Equipment degradation formulas are loaded internally from the system file. "
-    "Users do not need to upload the formula CSV."
-)
+with param_col2:
+    user_eta = st.number_input(
+        "Boiler η / n - Boiler Thermal Efficiency",
+        min_value=0.000001,
+        value=1.000000,
+        step=0.001,
+        format="%.6f",
+        help="Enter current boiler thermal efficiency value."
+    )
+
+with param_col3:
+    user_a = st.number_input(
+        "Reformer A - Catalyst Activity",
+        min_value=0.000001,
+        value=1.000000,
+        step=0.001,
+        format="%.6f",
+        help="Enter current catalyst activity value for the reformer."
+    )
 
 
 # -------------------------------------------------
@@ -797,18 +804,14 @@ except Exception as e:
 
 
 # -------------------------------------------------
-# Main UI
+# KPI Cards
 # -------------------------------------------------
-st.title("🏭 INEOS Equipment Carbon Footprint Calculator")
-st.write(
-    "Calculate equipment-wise carbon emissions and degradation for Boiler, Furnace, and Reformer "
-    "using INEOS daily CO₂ data and user-provided equipment parameters."
-)
-
 total_co2 = result_df["CO2_Emissions_tCO2e"].sum()
 total_ghg = result_df["Total_GHG_tCO2e"].sum()
 equipment_total = result_df["equipment_total_emissions_tCO2e"].sum()
 records = len(result_df)
+
+st.markdown("---")
 
 kpi1, kpi2, kpi3, kpi4 = st.columns(4)
 
@@ -828,7 +831,7 @@ st.markdown("---")
 
 
 # -------------------------------------------------
-# Tabs
+# Tabs - Formula Mapping tab removed
 # -------------------------------------------------
 tab1, tab2, tab3, tab4 = st.tabs([
     "📊 Summary",
@@ -839,13 +842,14 @@ tab1, tab2, tab3, tab4 = st.tabs([
 
 
 # -------------------------------------------------
-# Summary
+# Summary Tab
 # -------------------------------------------------
 with tab1:
     st.subheader("Equipment Degradation Summary")
 
     display_cols = [
         "Equipment",
+        "Parameter",
         "User Input",
         "Baseline Proxy",
         "Current User Proxy",
@@ -868,6 +872,7 @@ with tab1:
                 f"""
                 <div class="metric-card" style="border-left-color:{color};">
                     <h3>{row['Equipment']}</h3>
+                    <p><b>Parameter:</b> {row['Parameter']}</p>
                     <p><b>User Input:</b> {row['User Input']}</p>
                     <p><b>Status:</b> {row['Status']}</p>
                     <p><b>User Input Degradation:</b> {row['User Input Degradation % / Year']}% / year</p>
@@ -901,7 +906,7 @@ with tab1:
 
 
 # -------------------------------------------------
-# Trends
+# Trends Tab
 # -------------------------------------------------
 with tab2:
     st.subheader("Daywise / Weekwise / Monthwise Graphs")
@@ -1002,7 +1007,9 @@ with tab2:
             month
         )
 
-    st.info(f"Graph mode: **{granularity}** | Filter: **{filter_desc}** | Rows: **{len(filtered_df)}**")
+    st.info(
+        f"Graph mode: **{granularity}** | Filter: **{filter_desc}** | Rows: **{len(filtered_df)}**"
+    )
 
     graph_df = aggregate_for_graph(filtered_df, metric_col, granularity)
 
@@ -1035,7 +1042,7 @@ with tab2:
 
 
 # -------------------------------------------------
-# Report
+# Report Tab
 # -------------------------------------------------
 with tab3:
     st.subheader("Download Report")
@@ -1062,7 +1069,7 @@ with tab3:
 
 
 # -------------------------------------------------
-# Data
+# Data Tab
 # -------------------------------------------------
 with tab4:
     st.subheader("Processed Dataset")
